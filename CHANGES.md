@@ -14,6 +14,30 @@ of upstream so the two are never mistaken for each other.
 
 ---
 
+## Unreleased
+
+### hbbs: relay requests reach the device without the controller's token and permissions (2026-12-04)
+
+Reported by Magrathean UK Ltd; upstream fix by fufesou, rustdesk-server
+PR 756, commit `a04cdde`, ported here.
+
+- A `RequestRelay` that `hbbs` passes on to the device no longer carries the
+  controller's `token` or `control_permissions`. RustDesk's client takes
+  `control_permissions` from the relay request ahead of its local setting
+  (`Connection::permission`), so `hbbs` should not pass on a value a
+  controller supplied. The controller's token, a console access token or a
+  `cdw1`/`cdw2` ticket, is a credential the device has no use for; the device
+  policy still checks it first, and it now stays at `hbbs`.
+- `controlled_context` is unchanged: it was already replaced by `hbbs`'s own
+  `cd1/relay` tag. Upstream clears it; this fork keeps the tag.
+- `PunchHole` and `FetchLocalAddr` are built by `hbbs` and never carried
+  these fields.
+- Tests: a unit test in `src/rendezvous_server.rs`, based on upstream's;
+  `tests/stream_registration.rs` checks every WebSocket and TCP pairing of
+  controller and device; `tests/access_policy.rs` checks that an admitting
+  token or ticket does not reach the device.
+- `src/rendezvous_server.rs`: `relay_request_for_peer`.
+
 ## 1.5.1 (2026-11-05)
 
 ### hbbs: relay uuids checked before forwarding (2026-11-05)
