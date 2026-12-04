@@ -38,6 +38,24 @@ PR 756, commit `a04cdde`, ported here.
   token or ticket does not reach the device.
 - `src/rendezvous_server.rs`: `relay_request_for_peer`.
 
+### hbbr: IPv4 clients match the relay lists in their IPv4 form (2026-12-04)
+
+Upstream rustdesk-server PR 748, commit `680b603`, ported here.
+
+- `hbbr` listens dual-stack, so a direct IPv4 client is reported as
+  `::ffff:a.b.c.d`, while the blacklist and blocklist usually hold the plain
+  IPv4 that `ba` and `Ba` are given. During a relay session the lists were
+  checked with the mapped form only, so a blacklisted IPv4 client was never
+  throttled and one added to the blocklist did not lose its session. At
+  accept only the plain form was checked, so an entry in the mapped form, the
+  one `usage` prints, did not block the client.
+- For an IPv4-mapped client, an entry in either form now matches: in the
+  checks during a relay session, the blocklist check at accept, and the one
+  after the WebSocket handshake (only in this fork).
+- Tests in `src/relay_server.rs`: upstream's two, adapted to this fork's
+  `relay()`, and a unit test of the matching.
+- `src/relay_server.rs`: `listed`.
+
 ## 1.5.1 (2026-11-05)
 
 ### hbbs: relay uuids checked before forwarding (2026-11-05)
