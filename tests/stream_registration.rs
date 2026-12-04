@@ -653,6 +653,86 @@ async fn ws_relay_request_is_tagged_and_each_request_gets_one_reply() {
     assert!(extra.is_err(), "an unrequested reply got through: {extra:?}");
 }
 
+/// A relay request carrying the controller's token, permission overrides and
+/// audit context, all of which hbbs must keep from the device.
+fn relay_request_with_overrides(target: &str, key: &str) -> RendezvousMessage {
+    let mut request = RequestRelay {
+        id: target.to_owned(),
+        uuid: "override-uuid".into(),
+        relay_server: "relay.example".into(),
+        licence_key: key.to_owned(),
+        token: "controller-access-token".into(),
+        ..Default::default()
+    };
+    // Every permission bit, as a controller granting itself all of them would.
+    let permissions = request.control_permissions.mut_or_insert_default();
+    permissions.permissions = u64::MAX;
+    let context = request.controlled_context.mut_or_insert_default();
+    context.conn_audit_ref = "forged".into();
+    let mut msg = RendezvousMessage::new();
+    msg.set_request_relay(request);
+    msg
+}
+
+fn assert_stripped(forwarded: &RendezvousMessage, path: &str) {
+    assert!(forwarded.has_request_relay(), "{path}: {forwarded:?}");
+    let rr = forwarded.request_relay();
+    assert!(rr.token.is_empty(), "{path}: token forwarded");
+    assert!(rr.control_permissions.is_none(), "{path}: permissions");
+    assert_eq!(rr.controlled_context.conn_audit_ref, "cd1/relay", "{path}");
+    assert_eq!(rr.uuid, "override-uuid", "{path}");
+    assert_eq!(rr.relay_server, "relay.example", "{path}");
+}
+
+/// On every way a request can arrive and leave (WebSocket, plain and
+/// encrypted TCP), the device gets the relay request without the controller's
+/// token and permissions, and with hbbs's own context.
+#[tokio::test]
+async fn relay_request_reaches_the_device_without_controller_overrides() {
+    let server = Server::start().await;
+    let mut ws_device = server.ws_ip("198.51.100.40").await;
+    register(&mut ws_device, "123456780").await;
+    let mut native_device = Native::connect(&server, true).await;
+    native_device
+        .send(registration("123456781", b"123456781"))
+        .await;
+    assert_eq!(
+        native_device
+            .recv()
+            .await
+            .register_pk_response()
+            .result
+            .enum_value(),
+        Ok(register_pk_response::Result::OK)
+    );
+
+    let mut ws_controller = server.ws_ip("198.51.100.41").await;
+    send(
+        &mut ws_controller,
+        relay_request_with_overrides("123456780", &server.key),
+    )
+    .await;
+    assert_stripped(&recv(&mut ws_device).await, "WS to WS");
+    send(
+        &mut ws_controller,
+        relay_request_with_overrides("123456781", &server.key),
+    )
+    .await;
+    assert_stripped(&native_device.recv().await, "WS to TCP");
+
+    for encrypted in [false, true] {
+        let mut controller = Native::connect(&server, encrypted).await;
+        controller
+            .send(relay_request_with_overrides("123456780", &server.key))
+            .await;
+        assert_stripped(&recv(&mut ws_device).await, "TCP to WS");
+        controller
+            .send(relay_request_with_overrides("123456781", &server.key))
+            .await;
+        assert_stripped(&native_device.recv().await, "TCP to TCP");
+    }
+}
+
 async fn udp_exchange(udp: &UdpSocket, port: u16, msg: RendezvousMessage) -> Option<RendezvousMessage> {
     udp.send_to(&msg.write_to_bytes().unwrap(), ("127.0.0.1", port))
         .await

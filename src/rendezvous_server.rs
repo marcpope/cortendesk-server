@@ -16,7 +16,8 @@
 // failed UDP reply no longer rebuilds the UDP socket; the `release-id` admin
 // command; idle cache entries are pruned; key exchange version 1; device
 // uuids are not logged; UDP hole punching and IPv6 peer-to-peer
-// (`crate::punch`). See CHANGES.md.
+// (`crate::punch`). Modified on 2026-12-04: relay requests reach the device
+// without the controller's token and permission overrides. See CHANGES.md.
 // This file is part of a modified version of rustdesk-server, distributed under
 // the AGPL-3.0 like the original.
 
@@ -934,7 +935,7 @@ impl RendezvousServer {
                     );
                     return true;
                 }
-                Some(rendezvous_message::Union::RequestRelay(mut rf)) => {
+                Some(rendezvous_message::Union::RequestRelay(rf)) => {
                     // The length only: relay uuids are not logged.
                     if let Err(err) = validate_relay_uuid(&rf.uuid) {
                         log::warn!("Drop RequestRelay from {}: {} (length {})", peer_ip, err, rf.uuid.len());
@@ -961,9 +962,8 @@ impl RendezvousServer {
                     {
                         let target = rf.id.clone();
                         let mut msg_out = RendezvousMessage::new();
-                        rf.socket_addr = AddrMangle::encode(addr).into();
-                        rf.controlled_context = Self::audit_context("relay");
-                        msg_out.set_request_relay(rf);
+                        // The policy check above was the token's last use.
+                        msg_out.set_request_relay(Self::relay_request_for_peer(rf, addr));
                         allow_err!(self.send_to_peer(&target, msg_out).await);
                     }
                     return true;
@@ -1665,6 +1665,23 @@ impl RendezvousServer {
             conn_audit_ref: format!("{AUDIT_REF_PREFIX}{path}"),
             ..Default::default()
         })
+    }
+
+    /// The controller's relay request as the device gets it. RustDesk's
+    /// client takes `control_permissions` from the relay request ahead of its
+    /// local setting (`Connection::permission`), so hbbs does not pass on a
+    /// value a controller supplied. The controller's `token`, a console access
+    /// token or a `cdw1`/`cdw2` ticket, is a credential the device has no use
+    /// for; hbbs has already checked it, and it stays here.
+    /// `controlled_context` is hbbs's own path tag, as before.
+    fn relay_request_for_peer(request: RequestRelay, addr: SocketAddr) -> RequestRelay {
+        RequestRelay {
+            socket_addr: AddrMangle::encode(addr).into(),
+            token: Default::default(),
+            control_permissions: MessageField::none(),
+            controlled_context: Self::audit_context("relay"),
+            ..request
+        }
     }
 
     fn checked_answer(answer: String) -> String {
@@ -2839,6 +2856,38 @@ mod key_exchange_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Based on upstream's test. Upstream clears the context; hbbs puts its
+    // own path tag in its place.
+    #[test]
+    fn forwarded_relay_request_omits_token_permissions_and_audit_context() {
+        const KEYBOARD_ENABLED: u64 = 2;
+        let addr = (Ipv4Addr::LOCALHOST, 12345).into();
+        let mut request = RequestRelay::new();
+        request.id = "123456789".into();
+        request.uuid = "relay-session".into();
+        request.relay_server = "relay.example".into();
+        request.licence_key = "key".into();
+        request.secure = true;
+        request.token = "test-token".into();
+        request.socket_addr = AddrMangle::encode((Ipv4Addr::new(192, 0, 2, 9), 1).into()).into();
+        let policy = request.control_permissions.mut_or_insert_default();
+        policy.permissions = KEYBOARD_ENABLED;
+        let context = request.controlled_context.mut_or_insert_default();
+        context.conn_audit_ref = "audit-ref".into();
+
+        let forwarded = RendezvousServer::relay_request_for_peer(request, addr);
+        assert!(forwarded.token.is_empty());
+        assert!(forwarded.control_permissions.is_none());
+        assert_eq!(forwarded.controlled_context.conn_audit_ref, "cd1/relay");
+        assert_eq!(AddrMangle::decode(&forwarded.socket_addr), addr);
+        // What the device needs to join the relay is kept.
+        assert_eq!(forwarded.id, "123456789");
+        assert_eq!(forwarded.uuid, "relay-session");
+        assert_eq!(forwarded.relay_server, "relay.example");
+        assert_eq!(forwarded.licence_key, "key");
+        assert!(forwarded.secure);
+    }
 
     #[test]
     fn relay_uuid_validation() {

@@ -2,7 +2,8 @@
 // trusted proxies and a WebSocket handshake timeout; relay session reports.
 // Modified on 2026-11-04: a timeout on relay writes; pairing under one lock;
 // key file errors stop the server; a size limit before pairing; whole admin
-// console replies; relay session uuids are not logged. See CHANGES.md.
+// console replies; relay session uuids are not logged. Modified on 2026-12-04:
+// IPv4 clients match the relay lists in either form. See CHANGES.md.
 // This file is part of a modified version of rustdesk-server, distributed under
 // the AGPL-3.0 like the original.
 
@@ -437,8 +438,7 @@ async fn handle_connection(
         });
         return;
     }
-    let ip = ip.to_string();
-    if BLOCKLIST.read().await.get(&ip).is_some() {
+    if listed(&*BLOCKLIST.read().await, addr) {
         log::info!("{} blocked", ip);
         return;
     }
@@ -466,7 +466,7 @@ async fn make_pair(
         };
         let stream = ReadBudget::new(stream);
         let ws_stream = timeout(5_000, tokio_tungstenite::accept_hdr_async(stream, callback)).await??;
-        if BLOCKLIST.read().await.get(&addr.ip().to_string()).is_some() {
+        if listed(&*BLOCKLIST.read().await, addr) {
             log::info!("{} blocked", addr.ip());
             return Ok(());
         }
@@ -543,6 +543,15 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
             }
         }
     }
+}
+
+/// Is the client at `addr` on `list`? The dual-stack listener reports an IPv4
+/// client as ::ffff:a.b.c.d, while `ba` and `Ba` are usually given the plain
+/// IPv4 form; `usage` prints the mapped one. For such a client an entry in
+/// either form matches; any other address matches only its own form.
+fn listed(list: &HashSet<String>, addr: SocketAddr) -> bool {
+    list.contains(&addr.ip().to_string())
+        || list.contains(&hbb_common::try_into_v4(addr).ip().to_string())
 }
 
 /// Remove the waiter for `uuid` only if it is still the one holding `token`.
@@ -629,11 +638,11 @@ async fn relay(
 
         let n = tm.elapsed().as_millis() as usize;
         if n >= 1_000 {
-            if BLOCKLIST.read().await.get(&ip).is_some() {
+            if listed(&*BLOCKLIST.read().await, addr) {
                 log::info!("{} blocked", ip);
                 break;
             }
-            blacked = BLACKLIST.read().await.get(&ip).is_some();
+            blacked = listed(&*BLACKLIST.read().await, addr);
             tm = std::time::Instant::now();
             let speed = total_s / n;
             if speed > highest_s {
@@ -911,5 +920,88 @@ mod tests {
     async fn stalled_writes_end_the_relay_both_ways() {
         stalled_write_ends_relay(true).await;
         stalled_write_ends_relay(false).await;
+    }
+
+    #[test]
+    fn an_ipv4_mapped_client_matches_either_form_of_a_list_entry() {
+        let mapped: SocketAddr = "[::ffff:192.0.2.60]:1".parse().unwrap();
+        for entry in ["192.0.2.60", "::ffff:192.0.2.60"] {
+            let list: HashSet<String> = [entry.to_owned()].into();
+            assert!(listed(&list, mapped), "{entry} vs {mapped}");
+        }
+        // A plain IPv4 client matches the plain entry.
+        let list: HashSet<String> = ["192.0.2.60".to_owned()].into();
+        assert!(listed(&list, "192.0.2.60:1".parse().unwrap()));
+        let list: HashSet<String> = ["192.0.2.61".to_owned()].into();
+        assert!(!listed(&list, mapped));
+        // A real IPv6 client is not mistaken for anything else.
+        let list: HashSet<String> = ["2001:db8::60".to_owned()].into();
+        assert!(listed(&list, "[2001:db8::60]:1".parse().unwrap()));
+        assert!(!listed(&list, mapped));
+    }
+
+    // Upstream's test, adapted to this fork's relay() and TestStream.
+    #[hbb_common::tokio::test]
+    async fn only_a_blocklisted_ipv4_client_on_the_dual_stack_listener_is_cut_off() {
+        // The plain form is what `ba` is usually given; the mapped one is what `usage` shows.
+        // A client not listed must outlive the first list check, which runs at 3 s.
+        for (entry, client, cut_off) in [
+            ("192.0.2.55", "[::ffff:192.0.2.55]:1", true),
+            ("::ffff:192.0.2.55", "[::ffff:192.0.2.55]:1", true),
+            ("192.0.2.55", "[::ffff:192.0.2.56]:1", false),
+        ] {
+            BLOCKLIST.write().await.insert(entry.to_owned());
+            let mut stream = TestStream {
+                data: None,
+                stalled: false,
+            };
+            let mut peer: Box<dyn StreamTrait> = Box::new(TestStream {
+                data: None,
+                stalled: false,
+            });
+            let mut carried = 0;
+            let result = timeout(
+                if cut_off { 10_000 } else { 4_000 },
+                relay(
+                    client.parse().unwrap(),
+                    &mut stream,
+                    &mut peer,
+                    Limiter::new(1_000_000.),
+                    "blocklist-test".to_owned(),
+                    &mut carried,
+                ),
+            )
+            .await;
+            BLOCKLIST.write().await.remove(entry);
+            assert!(
+                matches!((cut_off, &result), (true, Ok(Ok(()))) | (false, Err(_))),
+                "client {client}, blocklist entry {entry}: {result:?}"
+            );
+        }
+    }
+
+    // Upstream's test.
+    #[hbb_common::tokio::test]
+    async fn a_client_blocklisted_in_either_form_is_refused_at_accept() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for (entry, refused) in [
+            ("192.0.2.57", true),
+            ("::ffff:192.0.2.57", true),
+            ("192.0.2.58", false),
+        ] {
+            BLOCKLIST.write().await.insert(entry.to_owned());
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let addr = "[::ffff:192.0.2.57]:1".parse().unwrap();
+            handle_connection(stream, addr, &Limiter::new(1_000_000.), "", false).await;
+            BLOCKLIST.write().await.remove(entry);
+            let read = timeout(1_000, client.read(&mut [0; 1])).await;
+            assert!(
+                matches!((refused, &read), (true, Ok(Ok(0))) | (false, Err(_))),
+                "blocklist entry {entry}: {read:?}"
+            );
+        }
     }
 }

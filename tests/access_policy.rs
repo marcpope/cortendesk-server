@@ -515,6 +515,22 @@ async fn access_token_and_web_ticket_identify_the_initiator() {
 
     let mut conn = punch(PORT_TOKEN, &key, &target.id, &ticket(600)).await;
     assert_forwarded(&mut conn, &target).await;
+
+    // A relay request is admitted on the same token or ticket, which then
+    // stays at hbbs: the device never sees it.
+    for token in ["token-of-approved".to_owned(), ticket(600)] {
+        let _conn = request_relay(PORT_TOKEN, &target.id, &token).await;
+        match target.forwarded(3000).await.map(|m| m.union) {
+            Some(Some(rendezvous_message::Union::RequestRelay(rr))) => {
+                assert!(rr.token.is_empty(), "the token reached the device");
+                // Vacuous here, the controller sends none; stream_registration covers it.
+                assert!(rr.control_permissions.is_none());
+                assert_eq!(rr.controlled_context.conn_audit_ref, "cd1/relay");
+            }
+            other => panic!("expected the relay request at the target, got {other:?}"),
+        }
+    }
+
     let mut conn = punch(PORT_TOKEN, &key, &target.id, &ticket(-5)).await;
     assert_refused(&mut conn, DENY_UNAPPROVED, punch_hole_response::Failure::LICENSE_MISMATCH).await;
 
